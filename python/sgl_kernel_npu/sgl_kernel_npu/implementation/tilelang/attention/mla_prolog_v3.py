@@ -110,12 +110,12 @@ def _backtrack(rows, bm):
     return ((-rows) % bm) // 16 * 16
 
 
-def _project(x, w, blocks):
+def _project(x, w, blocks, *, row_tile=None):
     rows, width = x.shape
     groups = w.shape[0] if w.ndim == 3 else 1
     k, n = w.shape[-2:]
     y = x.new_empty((rows, groups * n))
-    bm = _row_tile(rows)
+    bm = row_tile if row_tile is not None else _row_tile(rows)
     packed = w.stride(-2) == 1 and w.transpose(-1, -2).is_contiguous()
     matrix = w.transpose(-1, -2).view(groups * n, k) if packed else _nd(w).view(groups * k, n)
     kernel = _compile_projection(blocks, groups, width // groups, k, n, bm, packed, _backtrack(rows, bm))
@@ -126,7 +126,9 @@ def _project(x, w, blocks):
 @lru_cache(maxsize=32)
 def _compile_first_pair(blocks, hidden, rank, bm, backtrack=0):
     """Distribute Cq and CkvKr column tiles over the same Cube grid."""
-    BM, BN, BK = bm, 64, 512
+    # For 1536 + 576 columns, 16 + 6 tiles fit on 28 Cubes in one wave.
+    bn = 96 if (blocks, hidden, rank) == (28, 7168, 1536) else 64
+    BM, BN, BK = bm, bn, 512
     K, N = hidden, rank
     NT, KT = (N + 576) // BN, K // BK
 
@@ -231,7 +233,61 @@ def _compile_cq_norm(blocks, rank):
 
 
 @lru_cache(maxsize=32)
-def _compile_query_rope(blocks, heads, dim):
+def _compile_query_rope(blocks, heads, dim, group=1):
+    if group == 1:
+        return _compile_query_rope_one(blocks, heads, dim)
+    if group not in (4, 8) or heads % group:
+        raise ValueError("Query RoPE group must divide the head count")
+    H, D, G = heads, dim, group
+    NG = H // G
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((T.dynamic("RH"), D + 64), "bfloat16"),
+        Sin: T.Tensor((T.dynamic("R"), 64), "bfloat16"),
+        Cos: T.Tensor((T.dynamic("R"), 64), "bfloat16"),
+        Y: T.Tensor((T.dynamic("R"), H * 64), "bfloat16"),
+        R_s: T.int32,
+    ):
+        with T.Kernel(blocks) as bx:
+            # Every DMA row is 128 B. An extra row covers the final
+            # 256 B vld, of which only the first 32 pairs are consumed.
+            x = T.alloc_shared((G + 1, 64), "bfloat16")
+            sin = T.alloc_shared((128,), "bfloat16")
+            cos = T.alloc_shared((128,), "bfloat16")
+            y = T.alloc_shared((G * 64,), "bfloat16")
+            total = R_s * NG
+            for it in T.serial((total + blocks - 1) // blocks):
+                tid = it * blocks + bx
+                if tid < total:
+                    row = tid // NG
+                    head = (tid % NG) * G
+                    base = tid * G
+                    T.copy(X[base : base + G, D : D + 64], x[0:G, 0:64])
+                    T.copy(Sin[row, 0:64], sin[0:64])
+                    T.copy(Cos[row, 0:64], cos[0:64])
+                    with T.SimdVF():
+                        mask = S.pset(32, "PAT_VL32")
+                        pairs = S.pset(16)
+                        ca = S.vcvt(S.vld(cos[0], "UNPK_B16"), "float32", mask)
+                        sa = S.vcvt(S.vld(sin[0], "UNPK_B16"), "float32", mask)
+                        cb = S.vcvt(S.vld(cos[32], "UNPK_B16"), "float32", mask)
+                        sb = S.vcvt(S.vld(sin[32], "UNPK_B16"), "float32", mask)
+                        for j in range(G):
+                            v = S.vld(x[j, 0], "NORM")
+                            even = S.vcvt(v, "float32", pairs, part=0)
+                            odd = S.vcvt(v, "float32", pairs, part=1)
+                            lo = S.vsub(S.vmul(even, ca, mask), S.vmul(odd, sa, mask), mask)
+                            hi = S.vadd(S.vmul(even, sb, mask), S.vmul(odd, cb, mask), mask)
+                            S.vsts(y[j * 64], S.vcvt(lo, "bfloat16", mask), mask, "PK_B32", extent=32)
+                            S.vsts(y[j * 64 + 32], S.vcvt(hi, "bfloat16", mask), mask, "PK_B32", extent=32)
+                    T.copy(y, Y[row, head * 64 : head * 64 + G * 64])
+
+    return tilelang.compile(main, target="ascend")
+
+
+@lru_cache(maxsize=32)
+def _compile_query_rope_one(blocks, heads, dim):
     H, D = heads, dim
     WIDTH = H * (D + 64)
 
@@ -360,7 +416,10 @@ def mla_prolog_v3(
     qc_qr = _project(norm, weight_uq_qr, aic)
     query = _project(qc_qr, weight_uk, aic)
     qr = x.new_empty((rows, heads * 64))
-    _compile_query_rope(aiv, heads, dim)(qc_qr, sin, cos, qr, rows)
+    # Reuse each sine/cosine vector across eight heads of the same token.
+    group = 8 if (aic, heads, dim) == (28, 16, 128) and rows <= 128 else 1
+    rope_input = qc_qr.view(rows * heads, dim + 64) if group > 1 else qc_qr
+    _compile_query_rope(aiv, heads, dim, group)(rope_input, sin, cos, qr, rows)
     kv_rmsnorm_rope_cache(
         ckv_kr.view(rows, 1, 1, 576), rmsnorm_gamma_ckv.contiguous(),
         cos.view(rows, 1, 1, 64), sin.view(rows, 1, 1, 64),

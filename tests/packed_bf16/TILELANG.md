@@ -76,3 +76,28 @@ time per call for an eight-call graph replayed ten times per round, plus
 all samples and eager and replay accuracy. It excludes JIT, input
 generation, one-time weight preparation and graph capture. These repeated
 inputs characterize a warmed cache. Results do not measure model throughput.
+
+## Single-launch MXFP8 Prolog on Ascend 950
+
+Select `impl="tilelang_single"` with `weight_quant_mode=3` after preparing
+the weights once with `prepare_weights`. This opt-in path requires 28 AICs,
+56 AIVs, 1 to 64 tokens, hidden size 6144, query rank 2048, 16 local
+heads with 192 NoPE and 64 RoPE channels, and packed BF16 paged KV.
+Use distinct slots for valid tokens. All 16 heads of one token are
+processed by the same Vector worker in the Qc/Qr split and RoPE stage.
+The normal `auto` and `tilelang` routes keep their existing dispatch.
+
+From this directory, compare the three paths using the packed AscendC
+build. The following command uses one timed graph replay per backend
+and size, with one call per graph, following warm-up. It also checks
+eager and replay outputs and cache writes outside the timed region.
+
+```bash
+python3 bench_tilelang_single.py {1..16} 32 64 --cases 1 --rounds 1 --reps 1 --unroll 1
+```
+
+Single samples include possible submission gaps and queue delays. Use
+the default multi-round settings to estimate steady-state latency.
+Use `--check-only --cases 3` for additional inputs with changing scales
+and slots. A pass uses relative L2 thresholds. Inspect the per-field
+`max_abs` and `equal` values for exact numerical agreement.

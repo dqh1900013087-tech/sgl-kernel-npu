@@ -37,6 +37,15 @@ def _tilelang_impl(*args, **kwargs):
     return mla_prolog_v3(*args, **kwargs)
 
 
+@register_impl(_OP_NAME, "tilelang_single", supported_generations={Generation.ARCH35})
+def _tilelang_single_impl(*args, **kwargs):
+    if kwargs.get("weight_quant_mode", 0) != 3:
+        raise NotImplementedError("tilelang_single requires MXFP8 projection weights")
+    from ...implementation.tilelang.attention.mla_prolog_v3_mxfp8 import mla_prolog_v3_mxfp8
+
+    return mla_prolog_v3_mxfp8(*args, **kwargs, _single_kernel=True)
+
+
 @register_operator(_OP_NAME)
 def mla_prolog_v3(
     token_x,
@@ -63,6 +72,8 @@ def mla_prolog_v3(
     impl="tilelang" selects packed BF16 paged caches with BF16 or MXFP8
     projection weights (weight_quant_mode=0 or 3). Supply ND weights for
     repeated calls to avoid unpacking NZ projections in the hot path.
+    impl="tilelang_single" opts into the 28-Cube MXFP8 decode specialization
+    with 16 local heads and 1-64 token rows. It requires prepacked weights.
     """
     return get_impl_by_name(_OP_NAME, impl)(
         token_x,

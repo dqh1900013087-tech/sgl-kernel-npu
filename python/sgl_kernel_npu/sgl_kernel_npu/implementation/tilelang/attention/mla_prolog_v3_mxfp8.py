@@ -95,9 +95,15 @@ def _compile_mx_first_pair(blocks, k, rank, bm, bk, backtrack=0):
     Two independent output tensors preserve each consumer's contiguous rows.
     The two sets of weights and scales can reside in unrelated allocations.
     """
-    BM, BN, BK = bm, 64, bk
+    # 22 Cq tiles and 6 CkvKr tiles occupy exactly one wave on 28 Cubes.
+    bn = 96 if (blocks, k, rank) == (28, 6144, 2048) else 64
+    BM, BN, BK = bm, bn, bk
     K, N, SK = k, rank, k // 32
-    NT, KT, BS = (N + 576) // BN, K // BK, BK // 32
+    NQ = (N + BN - 1) // BN
+    NT, KT, BS = NQ + 576 // BN, K // BK, BK // 32
+    # Back up the final full-width Cq load, reduce the preceding store
+    # by the overlap, then start CkvKr exactly at column N.
+    OVER = NQ * BN - N
     STAGES = 2 if KT > 1 else 0
 
     @T.prim_func
@@ -125,7 +131,9 @@ def _compile_mx_first_pair(blocks, k, rank, bm, bk, backtrack=0):
                 task = it * blocks + bx
                 if task < total:
                     row = task // NT * BM
-                    col = task % NT * BN
+                    tile = task % NT
+                    col = T.if_then_else(tile >= NQ - 1, tile * BN - OVER, tile * BN) if OVER else tile * BN
+                    width = T.if_then_else(tile == NQ - 2, BN - OVER, BN) if OVER else BN
                     load = T.min(rows - row, BM)
                     extra = T.if_then_else(load < BM, backtrack, 0) if backtrack else 0
                     valid = T.if_then_else((rows - row > BM) & (rows - row < 2 * BM), BM - backtrack, load + extra) if backtrack else load
@@ -148,7 +156,7 @@ def _compile_mx_first_pair(blocks, k, rank, bm, bk, backtrack=0):
                             transpose_B=True, clear_accum=(j == 0),
                         )
                     if col < N:
-                        T.copy(c[0:valid, 0:BN], Cq[src : src + valid, col : col + BN])
+                        T.copy(c[0:valid, 0:width], Cq[src : src + valid, col : col + width])
                     else:
                         T.copy(c[0:valid, 0:BN], CkvKr[src : src + valid, col - N : col - N + BN])
 
@@ -176,6 +184,9 @@ def _project_mx_pair(x, wq, wkv, sx, sq, skv, blocks):
     cq = x.new_empty((rows, rank), dtype=torch.float32)
     ckv_kr = x.new_empty((rows, 576), dtype=torch.float32)
     bm, bk = _mx_tile(rows, k)
+    if (blocks, k, rank) == (28, 6144, 2048) and 64 < rows <= 128:
+        # One M tile, using the NZ pitch of the valid rows.
+        bm = (rows + 15) // 16 * 16
     _compile_mx_first_pair(blocks, k, rank, bm, bk, _backtrack(rows, bm))(
         x, wq.t(), wkv.t(), sx.contiguous().view(torch.uint8),
         sq.contiguous().view(torch.uint8), skv.contiguous().view(torch.uint8), cq, ckv_kr, rows,
@@ -412,11 +423,13 @@ def _compile_mx_parallel(blocks, k, n, bm, bn, bk, index_dtype, backtrack=0):
     """
     BM, BN, BK = bm, bn, bk
     K, N, SK = k, n, k // 32
-    NT, KT, BS = N // BN, K // BK, BK // 32
+    NT, KT, BS = (N + BN - 1) // BN, K // BK, BK // 32
+    # For N=4096, the last 160-wide read backs up 64 columns.
+    # Shorten the previous store so the two Cubes never race.
+    OVER = NT * BN - N
     STAGES = 2 if KT > 1 else 0
     CORES = 2 * blocks
-    # At most 64+128 rows of two FP8 tiles plus a full E8M0 scale panel.
-    # For rank=2048 and BK=1024 this is 396 KiB per Cube.
+    # Budget two FP8 panels and the full E8M0 scales together in L1.
     DOUBLE = KT > 1 and (BM + BN) * (2 * BK + SK) <= 480 * 1024
 
     @T.prim_func
@@ -461,7 +474,9 @@ def _compile_mx_parallel(blocks, k, n, bm, bn, bk, index_dtype, backtrack=0):
                 task = it * blocks + bx
                 if task < total:
                     row = task // NT * BM
-                    col = task % NT * BN
+                    tile = task % NT
+                    col = T.if_then_else(tile == NT - 1, tile * BN - OVER, tile * BN) if OVER else tile * BN
+                    width = T.if_then_else(tile == NT - 2, BN - OVER, BN) if OVER else BN
                     load = T.min(rows - row, BM)
                     extra = T.if_then_else(load < BM, backtrack, 0) if backtrack else 0
                     valid = T.if_then_else((rows - row > BM) & (rows - row < 2 * BM), BM - backtrack, load + extra) if backtrack else load
@@ -477,7 +492,7 @@ def _compile_mx_parallel(blocks, k, n, bm, bn, bk, index_dtype, backtrack=0):
                             a, b, c, sa[0:BM, ss : ss + BS], sb[0:BN, ss : ss + BS],
                             transpose_B=True, clear_accum=(j == 0),
                         )
-                    T.copy(c[0:valid, 0:BN], QcQr[src : src + valid, col : col + BN])
+                    T.copy(c[0:valid, 0:width], QcQr[src : src + valid, col : col + width])
 
             T.copy(Gamma, w)
             for irow in T.serial((rows + CORES - 1) // CORES):
@@ -557,6 +572,7 @@ def mla_prolog_v3_mxfp8(
     qc_qr_scale=1.0,
     kc_scale=1.0,
     tile_size=128,
+    _single_kernel=False,
     **kwargs,
 ):
     """Return the five V3 outputs using MX projections and a packed BF16 cache."""
@@ -615,6 +631,19 @@ def mla_prolog_v3_mxfp8(
     sin = rope_sin.contiguous().view(rows, 64)
     cos = rope_cos.contiguous().view(rows, 64)
     sx = dequant_scale_x.reshape(rows, -1)
+    if _single_kernel:
+        from .mla_prolog_v3_mxfp8_single import run_single
+
+        if (aic, aiv, hidden, rank, heads, dim) != (28, 56, 6144, 2048, 16, 192) or rows > 64:
+            raise NotImplementedError(
+                "tilelang_single requires 28 AICs, 56 AIVs, H=6144, rank=2048, 16 heads of 192+64, and 1-64 rows"
+            )
+        return run_single(
+            x, weight_dq, weight_dkv_kr, weight_uq_qr, weight_uk, sx,
+            dequant_scale_w_dq, dequant_scale_w_dkv_kr, dequant_scale_w_uq_qr,
+            rmsnorm_gamma_cq, rmsnorm_gamma_ckv, sin, cos, slots, kv_cache, batch, stride,
+            rmsnorm_epsilon_cq, qc_qr_scale, rmsnorm_epsilon_ckv, kc_scale, query_norm_flag,
+        )
     cq, ckv_kr = _project_mx_pair(
         x, weight_dq, weight_dkv_kr, sx, dequant_scale_w_dq, dequant_scale_w_dkv_kr, aic
     )
@@ -624,9 +653,18 @@ def mla_prolog_v3_mxfp8(
     n = heads * (dim + 64)
     if dequant_scale_w_uq_qr.shape != (n, rank // 32):
         raise ValueError("Expected WuqQr E8M0 scales [heads * (dim + 64), rank / 32]")
+    uk_tile = None
     if aiv == 2 * aic and weight_uq_qr.stride() == (1, rank):
         bm, bk = _mx_tile(rows, rank)
         bn = 128 if n >= 4096 and n % 128 == 0 else 64
+        if (aic, hidden, rank, n) == (28, 6144, 2048, 4096):
+            # 26 column tiles fit in one wave. Reduce BK for taller panels.
+            bn = 160
+            if 64 < rows <= 128:
+                bm = (rows + 15) // 16 * 16
+                bk = 512
+                if weight_uk.stride(-2) == 1 and weight_uk.transpose(-1, -2).is_contiguous():
+                    uk_tile = bm
         qc_qr = cq.new_empty((rows, n))
         _compile_mx_parallel(aic, rank, n, bm, bn, bk, idx_type, _backtrack(rows, bm))(
             norm, weight_uq_qr.t(), norm_scale.view(torch.uint8),
@@ -646,7 +684,7 @@ def mla_prolog_v3_mxfp8(
     _compile_mx_rope(aiv, heads, dim, idx_type, False, group)(
         qc_qr, qc, sin, cos, slots, qr, rows, pages * page, page, stride - page, 0.0, 1.0
     )
-    query = _project(qc, weight_uk, aic)
+    query = _project(qc, weight_uk, aic, row_tile=uk_tile)
     return (
         query.view(*batch, heads, 512),
         qr.view(*batch, heads, 64),
