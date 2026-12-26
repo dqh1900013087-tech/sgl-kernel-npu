@@ -1,9 +1,9 @@
 """Ascend 950 TileLang BF16 MLA decode for a paged [latent, RoPE] cache.
 
-The two GM query inputs stay separate. Each 16-head tile consumes 128 rows
+The two GM query inputs stay separate. Each group of 16, 32 or 64 heads consumes 128 rows
 per physical page, loading each KV row once. The Cube accumulates QK
 over four 128-column tiles plus 64 RoPE columns, then reuses the latent portion in L1 for PV.
-Each vector core tracks an FP32 online softmax for eight heads. Short batches distribute
+Each vector core tracks an FP32 online softmax for half the group. Short batches distribute
 the sequence across cores and reuse the TileLang split-reduction kernel.
 """
 
@@ -14,23 +14,58 @@ import tilelang
 import tilelang.ascend.language as T
 import torch
 from tilelang.ascend.language import simd as S
-from tilelang.layout import make_ascend_compact_nz_layout
+from tilelang.layout import (
+    make_ascend_compact_nz_layout,
+    make_ascend_l0c_layout,
+    make_ascend_nz_layout,
+)
 
 from ...utils.device_utils import get_npu_core_counts
 from .qsa_sparse_attention import _MAX_SPLITS, _compile_merge
 
 
 @lru_cache(None)
-def _compile_decode(heads: int, split_kv: bool, blocks: int):
-    M, N, D, K = 16, 128, 512, 576
+def _compile_decode(heads: int, blocks: int, full: bool, bypass_l2: bool, tile_heads: int = 16):
+    M, N, D, K = tile_heads, 128, 512, 576
     R = M // 2
     groups = heads // M
+    wide = M == 64
+    q_tiles = 2 if wide else 4
+    p_stride = K // M if wide else 1
+    hint = "NOTALLOC_KEEP" if bypass_l2 else "NORMAL_FV"
+
+    # Mode 4 pairs one Cube with two Vector cores. Cube explicitly handles
+    # id and id + 16. Each Vector uses its own local id.
+    # 0/1 logits ready, 2/3 probabilities ready, 4/5 PV ready, 6 task drained.
+    @T.macro
+    def publish(flag):
+        T.ascend_cross_core_set_flag(4, "PIPE_FIX", flag + 16)
+        T.ascend_cross_core_set_flag(4, "PIPE_FIX", flag)
+
+    @T.macro
+    def acquire(flag):
+        T.ascend_cross_core_wait_flag(4, "PIPE_FIX", flag + 16)
+        T.ascend_cross_core_wait_flag(4, "PIPE_FIX", flag)
+
+    @T.macro
+    def load_page(cache, slot, page, remain, buf):
+        if full:
+            T.copy(cache[page, :, :], buf[slot, :, :], l2_cache_ctrl=hint)
+        else:
+            if remain >= N:
+                T.copy(cache[page, :, :], buf[slot, :, :], l2_cache_ctrl=hint)
+            else:
+                # Bound the source without moving it. ND2NZ copies 'remain'
+                # rows at pitch 128 and fills the rest of all 36 NZ groups
+                # with zeros. Masking logits alone cannot prevent 0 * NaN in PV.
+                clipped = T.Tensor((page * N + remain, K), "bfloat16", cache.data)
+                T.copy(clipped[page * N : page * N + N, :], buf[slot, :, :], l2_cache_ctrl=hint)
 
     @T.prim_func
     def main(
         Q: T.Tensor((T.dynamic("B"), heads, D), "bfloat16"),
         QR: T.Tensor((T.dynamic("B"), heads, 64), "bfloat16"),
-        KV: T.Tensor((T.dynamic("S"), K), "bfloat16"),
+        KV: T.Tensor((T.dynamic("S"), N, K), "bfloat16"),
         Table: T.Tensor((T.dynamic("B"), T.dynamic("W")), "int32"),
         Lens: T.Tensor((T.dynamic("L"),), "int32"),
         Out: T.Tensor((T.dynamic("B"), heads, D), "bfloat16"),
@@ -42,270 +77,341 @@ def _compile_decode(heads: int, split_kv: bool, blocks: int):
         pages: T.int32,
         uniform: T.int32,
         splits: T.int32,
+        prefix: T.int32,
         scale: T.float32,
     ):
         with T.MixedKernel(blocks, sids=2) as (bx, sid):
             q_l1 = T.alloc_l1((M, D), "bfloat16")
             qr_l1 = T.alloc_l1((M, 64), "bfloat16")
-            kv_l1 = T.alloc_l1((N, K), "bfloat16")
-            p_l1 = T.alloc_l1((M, N), "bfloat16")
-            # The four query tiles stay in L0A throughout this split.
-            # QK and PV share two 32 KiB L0B tiles.
-            qa = T.alloc_l0a((4, M, N), "bfloat16")
+            # Three KV slots take 432 KiB. At M=64 the 72 KiB Q tile leaves
+            # too little L1 for separate P slots. Once QK reads Kr, its final
+            # 128 x 64 elements can hold P as 64 x 128 until PV consumes it.
+            kv_l1 = T.alloc_l1((3, N, K), "bfloat16")
+            if wide:
+                p_l1 = T.view(kv_l1, shape=(3 * p_stride, M, N))
+                T.annotate_layout({p_l1: make_ascend_nz_layout(p_l1)})
+            else:
+                p_l1 = T.alloc_l1((3, M, N), "bfloat16")
+            # Q stays in L0A for M<=32. At M=64, alternate its two 128-column
+            # tiles along with L0B, leaving space for the RoPE and P inputs.
+            qa = T.alloc_l0a((q_tiles, M, N), "bfloat16")
             ra = T.alloc_l0a((M, 64), "bfloat16")
             pa = T.alloc_l0a((M, N), "bfloat16")
-            kb = T.alloc_l0b((N, N), "bfloat16")
+            kb = T.alloc_l0b((2, N, N), "bfloat16")
             score = T.alloc_l0c((M, N), "float32")
-            pv = T.alloc_l0c((M, N), "float32")
-
-            tail = T.alloc_shared((16, K), "bfloat16")
-            logits = T.alloc_shared((R, N), "float32")
-            # ND-to-NZ scatter needs 16 logical rows. Fold the two
-            # 64-column halves of each AIV's eight rows onto the row axis.
-            prob = T.alloc_shared((M, 64), "bfloat16")
-            prob_nz = T.alloc_shared((M + 1, 64), "bfloat16")
-            T.annotate_layout({prob_nz: make_ascend_compact_nz_layout(prob_nz)})
-            update = T.alloc_shared((R, N), "float32")
+            pv = T.alloc_l0c((4, M, N), "float32")
+            # Each PV column tile has the same 16 rows, hence four adjacent
+            # NZ tiles can be transferred by FIX as a single 16 x 512 result.
+            pv_full = T.view(pv, shape=(M, D))
+            logits = T.alloc_shared((2, R, N), "float32")
+            update = T.alloc_shared((2, R, D), "float32")
+            prob_nz = T.alloc_shared((R + 1, N), "bfloat16")
+            T.annotate_layout(
+                {
+                    pv_full: make_ascend_l0c_layout(pv_full),
+                    prob_nz: make_ascend_compact_nz_layout(prob_nz),
+                }
+            )
             acc = T.alloc_shared((R, D), "float32")
-            dst = T.alloc_shared((R, D), "bfloat16")
+            if wide:
+                # Final normalization runs after the last PV update. The next
+                # task cannot publish P until the output DMA has drained.
+                dst = T.view(update, shape=(4, R, D), dtype="bfloat16")
+            else:
+                dst = T.alloc_shared((1, R, D), "bfloat16")
             maxima = T.alloc_shared((64,), "float32")
             sums = T.alloc_shared((64,), "float32")
-            alpha = T.alloc_shared((64,), "float32")
-
-            # Keep the next KV page in a separate L1 tile. The tail staging
-            # tile, online state and QK accumulator are reused in place.
-            T.annotate_buffer_versions(
-                {kv_l1: 2, kb: 2, score: 1, tail: 1, acc: 1, maxima: 1, sums: 1}
-            )
-            total = batch * groups * splits
+            alpha = T.alloc_shared((2, 64), "float32")
+            # The prefix writes directly to Out. Only the suffix needs Part,
+            # Maxima, Sums and the second kernel for the split reduction.
+            total = prefix + (batch * groups - prefix) * splits
             for it in T.serial((total + blocks - 1) // blocks):
                 tid = it * blocks + bx
                 if tid < total:
-                    unit = tid // splits
-                    split = tid % splits
+                    unit = T.alloc_var("int32", init=tid)
+                    split = T.alloc_var("int32", init=0)
+                    if tid >= prefix:
+                        unit = prefix + (tid - prefix) // splits
+                        split = (tid - prefix) % splits
                     row = unit // groups
-                    h = (unit % groups) * M
+                    h = unit % groups * M
                     length = T.alloc_var("int32", init=uniform)
-                    if uniform == 0:
-                        length = T.min(width * 128, T.max(0, Lens[row]))
+                    if not full:
+                        if uniform == 0:
+                            length = T.min(width * N, T.max(0, Lens[row]))
                     nt = (length + N - 1) // N
-                    begin = T.alloc_var("int32", init=nt * split // splits)
-                    end = T.alloc_var("int32", init=nt * (split + 1) // splits)
+                    begin = T.alloc_var("int32", init=0)
+                    end = T.alloc_var("int32", init=nt)
+                    if tid >= prefix:
+                        begin = nt * split // splits
+                        end = nt * (split + 1) // splits
+                    count = end - begin
+                    with T.Cube():
+                        if count > 0:
+                            # M->MTE1 slots 2/3 protect L0B and slot 4 protects P.
+                            # FIX->M slots 0/1 protect the two distinct L0C regions.
+                            T.ascend_set_flag("M_MTE1", 2)
+                            T.ascend_set_flag("M_MTE1", 3)
+                            T.ascend_set_flag("M_MTE1", 4)
+                            T.ascend_set_flag("FIX_M", 0)
+                            T.ascend_set_flag("FIX_M", 1)
+                            T.ascend_set_flag("MTE1_MTE2", 1)
+                            T.ascend_set_flag("MTE1_MTE2", 2)
+                            T.copy(Q[row, h : h + M, 0:D], q_l1)
+                            T.copy(QR[row, h : h + M, 0:64], qr_l1)
+                            T.ascend_set_flag("MTE2_MTE1", 3)
+                            base0 = T.min(pages - 1, T.max(0, Table[row, begin]))
+                            load_page(KV, 0, base0, length - begin * N, kv_l1)
+                            T.ascend_set_flag("MTE2_MTE1", 0)
+                            T.ascend_wait_flag("MTE2_MTE1", 3)
+                            if not wide:
+                                for k in T.unroll(4):
+                                    T.copy(q_l1[:, k * N : k * N + N], qa[k, :, :])
+                            T.copy(qr_l1, ra)
+                            # Prefetch i+1, compute QK(i), then consume P(i-1).
+                            # Slot i-1 is reusable only after its final V load.
+                            for i in T.serial(count + 1):
+                                if i + 1 < count:
+                                    nxt = (i + 1) % 3
+                                    base = T.min(pages - 1, T.max(0, Table[row, begin + i + 1]))
+                                    T.ascend_wait_flag("MTE1_MTE2", nxt)
+                                    load_page(KV, nxt, base, length - (begin + i + 1) * N, kv_l1)
+                                    T.ascend_set_flag("MTE2_MTE1", nxt)
+                                if i < count:
+                                    cur = i % 3
+                                    st = i % 2
+                                    T.ascend_wait_flag("MTE2_MTE1", cur)
+                                    T.ascend_wait_flag("FIX_M", 0)
+                                    for k in T.unroll(4):
+                                        z = (i + k) % 2
+                                        T.ascend_wait_flag("M_MTE1", 2 + z)
+                                        if wide:
+                                            T.copy(q_l1[:, k * N : k * N + N], qa[z, :, :])
+                                        T.copy(kv_l1[cur, :, k * N : k * N + N], kb[z, :, :])
+                                        T.ascend_set_flag("MTE1_M", 2 + z)
+                                        T.ascend_wait_flag("MTE1_M", 2 + z)
+                                        T.gemm(
+                                            qa[z if wide else k, :, :],
+                                            kb[z, :, :],
+                                            score,
+                                            transpose_B=True,
+                                            clear_accum=(k == 0),
+                                        )
+                                        T.ascend_set_flag("M_MTE1", 2 + z)
+                                    T.ascend_wait_flag("M_MTE1", 2 + st)
+                                    T.copy(kv_l1[cur, :, D:K], kb[st, :, 0:64])
+                                    T.ascend_set_flag("MTE1_M", 2 + st)
+                                    T.ascend_wait_flag("MTE1_M", 2 + st)
+                                    T.gemm(
+                                        ra,
+                                        kb[st, :, 0:64],
+                                        score,
+                                        transpose_B=True,
+                                        clear_accum=False,
+                                    )
+                                    T.ascend_set_flag("M_MTE1", 2 + st)
+                                    T.ascend_set_flag("M_FIX", 0)
+                                    T.ascend_wait_flag("M_FIX", 0)
+                                    T.dual_copy(score, logits[st, :, :])
+                                    publish(st)
+                                    T.ascend_set_flag("FIX_M", 0)
+                                if i > 0:
+                                    old = (i + 2) % 3
+                                    prev_stage = (i + 1) % 2
+                                    T.ascend_cross_core_wait_flag(4, "PIPE_MTE1", 18 + prev_stage)
+                                    T.ascend_cross_core_wait_flag(4, "PIPE_MTE1", 2 + prev_stage)
+                                    T.ascend_wait_flag("M_MTE1", 4)
+                                    T.copy(p_l1[(old + 1) * p_stride - 1, :, :], pa)
+                                    T.ascend_wait_flag("FIX_M", 1)
+                                    for col in T.unroll(4):
+                                        u = (i + col + 1) % 2
+                                        T.ascend_wait_flag("M_MTE1", 2 + u)
+                                        T.copy(
+                                            kv_l1[old, :, col * N : col * N + N],
+                                            kb[u, :, :],
+                                            transpose=True,
+                                        )
+                                        T.ascend_set_flag("MTE1_M", 2 + u)
+                                        T.ascend_wait_flag("MTE1_M", 2 + u)
+                                        T.gemm(
+                                            pa,
+                                            kb[u, :, :],
+                                            pv[col, :, :],
+                                            transpose_B=True,
+                                            clear_accum=True,
+                                        )
+                                        T.ascend_set_flag("M_MTE1", 2 + u)
+                                    T.ascend_set_flag("MTE1_MTE2", old)
+                                    T.ascend_set_flag("M_MTE1", 4)
+                                    T.ascend_set_flag("M_FIX", 1)
+                                    T.ascend_wait_flag("M_FIX", 1)
+                                    T.dual_copy(pv_full, update[prev_stage, :, :])
+                                    publish(4 + prev_stage)
+                                    T.ascend_set_flag("FIX_M", 1)
+                            T.ascend_wait_flag("MTE1_MTE2", 0)
+                            T.ascend_wait_flag("MTE1_MTE2", 1)
+                            T.ascend_wait_flag("MTE1_MTE2", 2)
+                            T.ascend_wait_flag("M_MTE1", 2)
+                            T.ascend_wait_flag("M_MTE1", 3)
+                            T.ascend_wait_flag("M_MTE1", 4)
+                            T.ascend_wait_flag("FIX_M", 0)
+                            T.ascend_wait_flag("FIX_M", 1)
+                            # Reading P(i) protects logits(i) from QK(i+2).
+                            # P(i+2) in turn follows the Vector update for i.
+                            # Drain the final outstanding update before changing tasks.
+                            acquire(6)
+                    with T.Vector():
+                        T.ascend_set_flag("MTE3_V", 0)
+                        with T.SimdVF():
+                            mask = S.pset(32, "PAT_ALL")
+                            zero = S.vdup(T.float32(0.0), "float32", mask)
+                            neg = S.vdup(-T.infinity("float32"), "float32", mask)
+                            S.vsts(maxima[0], neg, mask, "NORM_B32")
+                            S.vsts(sums[0], zero, mask, "NORM_B32")
+                            for r in range(R):
+                                for d in range(0, D, 64):
+                                    S.vsts(acc[r, d], zero, mask, "NORM_B32")
 
-                    with T.SimdVF():
-                        mask = S.pset(32, "PAT_ALL")
-                        zero = S.vdup(T.float32(0.0), "float32", mask)
-                        neg = S.vdup(-T.infinity("float32"), "float32", mask)
-                        S.vsts(maxima[0], neg, mask, "NORM_B32")
-                        S.vsts(sums[0], zero, mask, "NORM_B32")
-                        for r in range(R):
-                            for d in range(0, D, 64):
-                                S.vsts(acc[r, d], zero, mask, "NORM_B32")
-
-                    T.copy(Q[row, h : h + M, 0:D], q_l1)
-                    T.copy(QR[row, h : h + M, 0:64], qr_l1)
-                    for k in T.serial(4):
-                        T.assume_conflict(qa)
-                        T.copy(q_l1[0:M, k * N : (k + 1) * N], qa[k, 0:M, 0:N])
-                    T.copy(qr_l1, ra)
-                    for dt in T.Pipelined(end - begin, num_stages=2):
-                        # The same scratch tiles are reused serially. Treat their
-                        # dependencies conservatively instead of asking the
-                        # scheduler to prove overlap for each dynamic split.
-                        T.assume_conflict(q_l1)
-                        T.assume_conflict(qr_l1)
-                        # The two AIVs own disjoint rows. Keep dependencies
-                        # from both half-tiles to the Cube's full-tile read.
-                        T.assume_no_conflict(p_l1[0:R, 0:64], p_l1[R:M, 0:64])
-                        T.assume_no_conflict(p_l1[0:R, 64:N], p_l1[R:M, 64:N])
-                        T.assume_conflict(qa)
-                        T.assume_conflict(ra)
-                        T.assume_conflict(pa)
-                        T.assume_conflict(kb)
-                        T.assume_conflict(score)
-                        T.assume_conflict(tail)
-                        T.assume_conflict(logits)
-                        T.assume_conflict(prob)
-                        T.assume_conflict(prob_nz)
-                        T.assume_conflict(maxima)
-                        T.assume_conflict(sums)
-                        T.assume_conflict(alpha)
-                        t = begin + dt
-                        page = T.max(0, T.min(pages - 1, Table[row, t]))
-                        base = page * N
-                        valid = T.alloc_var("int32", init=T.min(N, length - t * N))
-                        if valid == N:
-                            T.copy(KV[base : base + N, 0:K], kv_l1)
-                        else:
-                            # Inactive cache rows may contain NaNs. Masking the
-                            # scores alone would still allow 0 * NaN in PV.
-                            # ND-to-NZ conversion also uses UB scratch. Stage
-                            # only a quarter of the physical page at a time.
-                            for chunk in T.serial(4):
-                                T.assume_conflict(tail)
-                                c0 = chunk * 32
-                                r0 = c0 + sid * 16
-                                T.assume_no_conflict(
-                                    kv_l1[c0 : c0 + 16, 0:K],
-                                    kv_l1[c0 + 16 : c0 + 32, 0:K],
-                                )
-                                count = T.alloc_var(
-                                    "int32", init=T.min(16, T.max(0, valid - r0))
+                        # Preserve alpha(i-1) while producing alpha(i).
+                        for i in T.serial(count + 1):
+                            if i < count:
+                                st = i % 2
+                                cur = i % 3
+                                T.ascend_wait_flag("MTE3_V", 0)
+                                T.ascend_cross_core_wait_flag(4, "PIPE_V", st)
+                                valid = T.alloc_var(
+                                    "int32", init=T.min(N, length - (begin + i) * N)
                                 )
                                 with T.SimdVF():
                                     mask = S.pset(32, "PAT_ALL")
-                                    z = S.vdup(T.float32(0.0), "float32", mask)
-                                    zb = S.vcvt(z, "bfloat16", mask)
-                                    for r in range(16):
-                                        for d in range(0, K, 64):
-                                            S.vsts(tail[r, d], zb, mask, "PK_B32")
-                                if count > 0:
-                                    T.copy(
-                                        KV[base + r0 : base + r0 + count, 0:K],
-                                        tail[0:count, 0:K],
+                                    first = S.pset(32, "PAT_VL1")
+                                    if not full:
+                                        ev_mask = S.update_mask((valid + 1) // 2, 32)
+                                        od_mask = S.update_mask(valid // 2, 32)
+                                        fill = S.vdup(-T.infinity("float32"), "float32", mask)
+                                    # Load even/odd pairs and pack the two BF16 halves
+                                    # directly into compact NZ at pitch R+1.
+                                    m16 = S.pset(16, "PAT_VL128")
+                                    ptr = S.make_ubuf_ptr(
+                                        T.access_ptr(prob_nz[0, 0], "w", R + 1, N), "bfloat16"
                                     )
-                                T.dual_copy(tail, kv_l1[c0 : c0 + 32, 0:K])
-
-                        # Separate the four equal-width tiles from the RoPE tail.
-                        # A conditional inside a five-step loop serializes L0B
-                        # reuse on A5. Keep the final step pipelined to advance
-                        # the same ping-pong counter before PV starts.
-                        for k in T.Pipelined(4, num_stages=2):
-                            T.assume_conflict(kb)
-                            T.assume_conflict(score)
-                            T.copy(kv_l1[0:N, k * N : (k + 1) * N], kb)
-                            T.gemm(
-                                qa[k, 0:M, 0:N],
-                                kb,
-                                score,
-                                transpose_B=True,
-                                clear_accum=(k == 0),
-                            )
-                        for k_last in T.Pipelined(1, num_stages=2):
-                            T.copy(kv_l1[0:N, D:K], kb[0:N, 0:64])
-                            T.gemm(
-                                ra,
-                                kb[0:N, 0:64],
-                                score,
-                                transpose_B=True,
-                                clear_accum=False,
-                            )
-                        T.dual_copy(score, logits)
-
-                        with T.SimdVF():
-                            mask = S.pset(32, "PAT_ALL")
-                            first = S.pset(32, "PAT_VL1")
-                            first_half = S.update_mask(T.min(valid, 64), 32)
-                            second_half = S.update_mask(T.max(valid - 64, 0), 32)
-                            neg = S.vdup(-T.infinity("float32"), "float32", mask)
-                            for r in range(R):
-                                x = S.vmuls(S.vld(logits[r, 0], "NORM"), scale, mask)
-                                y = S.vmuls(S.vld(logits[r, 64], "NORM"), scale, mask)
-                                x = S.vsel(x, neg, first_half)
-                                y = S.vsel(y, neg, second_half)
-                                max_pair = S.vmax(x, y, mask)
-                                prev = S.vld(maxima[r], "BRC_B32")
-                                nxt = S.vmax(
-                                    prev, S.vdupv(S.vcmax(max_pair, mask), mask), mask
+                                    for r in range(R):
+                                        even, odd = S.vld2(logits[st, r, 0], "DINTLV_B32")
+                                        x = S.vmuls(even, scale, mask)
+                                        y = S.vmuls(odd, scale, mask)
+                                        if not full:
+                                            x = S.vsel(x, fill, ev_mask)
+                                            y = S.vsel(y, fill, od_mask)
+                                        max_pair = S.vmax(x, y, mask)
+                                        prev = S.vld(maxima[r], "BRC_B32")
+                                        nxt = S.vmax(
+                                            prev, S.vdupv(S.vcmax(max_pair, mask), mask), mask
+                                        )
+                                        corr = S.vexpdif(prev, nxt, mask)
+                                        w = S.vexpdif(x, nxt, mask)
+                                        w1 = S.vexpdif(y, nxt, mask)
+                                        pair_sum = S.vadd(w, w1, mask)
+                                        old = S.vld(sums[r], "BRC_B32")
+                                        next_sum = S.vadd(
+                                            S.vmul(old, corr, mask),
+                                            S.vcadd(pair_sum, mask),
+                                            mask,
+                                        )
+                                        S.vsts(maxima[r], nxt, first, "ONEPT_B32")
+                                        S.vsts(sums[r], next_sum, first, "ONEPT_B32")
+                                        S.vsts(alpha[st, r], corr, first, "ONEPT_B32")
+                                        be = S.vcvt(w, "bfloat16", mask, sat=False, part=0)
+                                        bo = S.vcvt(w1, "bfloat16", mask, sat=False, part=1)
+                                        packed = S.vor(
+                                            T.reinterpret(be, "uint16x128"),
+                                            T.reinterpret(bo, "uint16x128"),
+                                            m16,
+                                        )
+                                        ptr = S.vsstb(
+                                            T.reinterpret(packed, "bfloat16x128"),
+                                            ptr,
+                                            T.int32(((R + 1) << 16) | 1),
+                                            m16,
+                                            update=True,
+                                        )
+                                T.ascend_set_flag("V_MTE3", 0)
+                                T.ascend_wait_flag("V_MTE3", 0)
+                                T.copy(
+                                    prob_nz[0:R, :],
+                                    p_l1[(cur + 1) * p_stride - 1, sid * R : sid * R + R, :],
                                 )
-                                corr = S.vexpdif(prev, nxt, mask)
-                                w = S.vexpdif(x, nxt, mask)
-                                w1 = S.vexpdif(y, nxt, mask)
-                                pair_sum = S.vadd(w, w1, mask)
-                                old = S.vld(sums[r], "BRC_B32")
-                                new = S.vadd(
-                                    S.vmul(old, corr, mask),
-                                    S.vcadd(pair_sum, mask),
-                                    mask,
-                                )
-                                S.vsts(maxima[r], nxt, first, "ONEPT_B32")
-                                S.vsts(sums[r], new, first, "ONEPT_B32")
-                                S.vsts(alpha[r], corr, first, "ONEPT_B32")
-                                S.vsts(
-                                    prob[r, 0],
-                                    S.vcvt(w, "bfloat16", mask, sat=False),
-                                    mask,
-                                    "PK_B32",
-                                )
-
-                                S.vsts(
-                                    prob[r + R, 0],
-                                    S.vcvt(w1, "bfloat16", mask, sat=False),
-                                    mask,
-                                    "PK_B32",
-                                )
-
-                        T.copy(prob, prob_nz[0:M, 0:64])
-                        T.dual_copy(prob_nz[0:R, 0:64], p_l1[0:M, 0:64])
-                        T.dual_copy(prob_nz[R:M, 0:64], p_l1[0:M, 64:N])
-                        T.copy(p_l1, pa)
-                        for col in T.Pipelined(4, num_stages=2):
-                            T.assume_conflict(kb)
-                            T.assume_conflict(pv)
-                            T.assume_conflict(update)
-                            T.assume_conflict(acc)
-                            d0 = col * N
-                            T.copy(kv_l1[0:N, d0 : d0 + N], kb, transpose=True)
-                            T.gemm(pa, kb, pv, transpose_B=True, clear_accum=True)
-                            T.dual_copy(pv, update)
+                                T.ascend_set_flag("MTE3_V", 0)
+                                T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 2 + st)
+                            if i > 0:
+                                prev_stage = (i + 1) % 2
+                                T.ascend_cross_core_wait_flag(4, "PIPE_V", 4 + prev_stage)
+                                with T.SimdVF():
+                                    mask = S.pset(32, "PAT_ALL")
+                                    for r in range(R):
+                                        corr = S.vld(alpha[prev_stage, r], "BRC_B32")
+                                        for d in range(0, D, 64):
+                                            prev = S.vld(acc[r, d], "NORM")
+                                            curval = S.vld(update[prev_stage, r, d], "NORM")
+                                            val = S.vadd(S.vmul(prev, corr, mask), curval, mask)
+                                            S.vsts(acc[r, d], val, mask, "NORM_B32")
+                        if count > 0:
+                            T.ascend_cross_core_set_flag(4, "PIPE_V", 6)
+                        T.ascend_wait_flag("MTE3_V", 0)
+                        if tid >= prefix:
+                            T.ascend_set_flag("V_MTE3", 1)
+                            T.ascend_wait_flag("V_MTE3", 1)
+                            T.ascend_set_flag("V_S", 0)
+                            T.ascend_wait_flag("V_S", 0)
+                            for r in T.serial(R):
+                                # (unit, head, split) identifies a unique output row.
+                                idx = ((unit - prefix) * M + sid * R + r) * splits + split
+                                T.copy(acc[r, 0:D], Part[idx, 0:D])
+                                Maxima[idx] = maxima[r]
+                                Sums[idx] = sums[r]
+                        else:
                             with T.SimdVF():
                                 mask = S.pset(32, "PAT_ALL")
+                                one = S.vdup(T.float32(1.0), "float32", mask)
                                 for r in range(R):
-                                    corr = S.vld(alpha[r], "BRC_B32")
-                                    for d in range(0, N, 64):
-                                        prev = S.vld(acc[r, d0 + d], "NORM")
-                                        cur = S.vld(update[r, d], "NORM")
-                                        val = S.vadd(
-                                            S.vmul(prev, corr, mask), cur, mask
+                                    den = S.vmax(S.vld(sums[r], "BRC_B32"), one, mask)
+                                    for d in range(0, D, 64):
+                                        y = S.vdiv(S.vld(acc[r, d], "NORM"), den, mask)
+                                        S.vsts(
+                                            dst[0, r, d],
+                                            S.vcvt(y, "bfloat16", mask, sat=False),
+                                            mask,
+                                            "PK_B32",
                                         )
-                                        S.vsts(acc[r, d0 + d], val, mask, "NORM_B32")
+                            T.ascend_set_flag("V_MTE3", 1)
+                            T.ascend_wait_flag("V_MTE3", 1)
+                            T.copy(dst[0, :, :], Out[row, h + sid * R : h + sid * R + R, 0:D])
 
-                    if split_kv:
-                        for r in T.serial(R):
-                            # (unit, head, split) identifies a unique output row.
-                            T.assume_no_conflict(Part, cross=True)
-                            T.assume_no_conflict(Maxima, cross=True)
-                            T.assume_no_conflict(Sums, cross=True)
-                            idx = (unit * M + sid * R + r) * splits + split
-                            T.copy(acc[r, 0:D], Part[idx, 0:D])
-                            Maxima[idx] = maxima[r]
-                            Sums[idx] = sums[r]
-                    else:
-                        T.assume_conflict(dst)
-                        T.assume_no_conflict(Out, cross=True)
-                        with T.SimdVF():
-                            mask = S.pset(32, "PAT_ALL")
-                            one = S.vdup(T.float32(1.0), "float32", mask)
-                            for r in range(R):
-                                den = S.vmax(S.vld(sums[r], "BRC_B32"), one, mask)
-                                for d in range(0, D, 64):
-                                    y = S.vdiv(S.vld(acc[r, d], "NORM"), den, mask)
-                                    S.vsts(
-                                        dst[r, d],
-                                        S.vcvt(y, "bfloat16", mask, sat=False),
-                                        mask,
-                                        "PK_B32",
-                                    )
-                        T.dual_copy(dst, Out[row, h : h + M, 0:D])
+                        T.ascend_set_flag("MTE3_V", 1)
+                        T.ascend_wait_flag("MTE3_V", 1)
 
-    return tilelang.compile(main, target="ascend")
+    return tilelang.compile(main, target="ascend", pass_configs={"tl.enable_auto_schedule": False})
 
 
-def _decode_splits(units, pages, cores):
-    """Balance long rows across the Cube grid without splitting short pages."""
-    base = max(1, min(_MAX_SPLITS, cores // units, pages))
-    if pages < 16 or units * 2 < cores or units >= 2 * cores:
-        return base
+def _partition(units: int, pages: int, cores: int):
+    """Return direct output units followed by a suffix with the same split count."""
+    tail = units % cores
+    # Avoid an extra reduction launch on short rows. Otherwise spread the
+    # final, partially occupied wave across the remaining Cube cores.
+    if pages <= 6 or not tail:
+        return units, 1
+    splits = min(cores // tail, _MAX_SPLITS, pages)
+    if splits <= 3 and pages <= 8:
+        return units, 1
+    if units < cores and units * 2 >= cores and pages >= 16:
+        # With more than half a wave, a few extra waves can still lower
+        # the maximum page count per core. Estimate in quarter-page units.
+        def cost(n):
+            waves = (units * n + cores - 1) // cores
+            depth = (pages + n - 1) // n
+            return waves * (4 * depth + 3) + (10 if n > 1 else 0)
 
-    def cost(splits):
-        waves = (units * splits + cores - 1) // cores
-        depth = (pages + splits - 1) // splits
-        # A5 estimate in quarter-page units. Each wave reloads Q, and
-        # splitting adds a separate vector reduction. Prefer fewer splits
-        # on ties and cap temporary storage when the table is overprovisioned.
-        return waves * (4 * depth + 3) + (10 if splits > 1 else 0)
-
-    return min(range(1, min(pages, _MAX_SPLITS, 7) + 1), key=cost)
+        splits = min(range(1, min(pages, _MAX_SPLITS, 7) + 1), key=cost)
+    return (units - tail, splits) if splits > 1 else (units, 1)
 
 
 def _lengths(lengths, table, batch, width):
@@ -316,9 +422,7 @@ def _lengths(lengths, table, batch, width):
             and lengths.shape == (batch,)
             and lengths.is_contiguous()
         ):
-            raise ValueError(
-                "actual_seq_lengths_kv must be a contiguous NPU int32 [B] tensor"
-            )
+            raise ValueError("actual_seq_lengths_kv must be a contiguous NPU int32 [B] tensor")
         return lengths, 0, width * 128
     if not isinstance(lengths, (tuple, list)) or len(lengths) != batch:
         raise ValueError("Provide one actual_seq_lengths_kv value per batch row")
@@ -370,15 +474,8 @@ def fused_infer_attention_score(
         raise NotImplementedError(
             "TileLang FIA supports only unmasked BSND packed MLA decode without LSE"
         )
-    if (
-        query.ndim != 4
-        or query.shape[1:] != (1, num_heads, 512)
-        or not num_heads
-        or num_heads % 16
-    ):
-        raise ValueError(
-            "Expected query [B, 1, H, 512] with H a positive multiple of 16"
-        )
+    if query.ndim != 4 or query.shape[1:] != (1, num_heads, 512) or not num_heads or num_heads % 16:
+        raise ValueError("Expected query [B, 1, H, 512] with H a positive multiple of 16")
     batch = query.shape[0]
     if not batch or query_rope.shape != (batch, 1, num_heads, 64):
         raise ValueError("Expected query_rope [B, 1, H, 64] with B > 0")
@@ -426,17 +523,31 @@ def fused_infer_attention_score(
     width = block_table.shape[1]
     lens, uniform, max_len = _lengths(actual_seq_lengths_kv, block_table, batch, width)
     aic, aiv = get_npu_core_counts(device.index or 0)
-    units = batch * (num_heads // 16)
-    splits = _decode_splits(units, (max_len + 127) // 128, aic)
-    items = batch * num_heads
+    npages = (max_len + 127) // 128
+    # Larger groups reuse the same KV page across more heads. Keep smaller
+    # groups for short rows and when even a maximum split would underfill
+    # the Cube grid at 64 heads per group.
+    tile_heads = 16
+    if num_heads % 32 == 0 and (npages > 8 or batch * (num_heads // 16) > aic):
+        tile_heads = 32
+        if num_heads % 64 == 0 and batch * (num_heads // 64) * min(_MAX_SPLITS, npages) >= aic:
+            tile_heads = 64
+    units = batch * (num_heads // tile_heads)
+    prefix, splits = _partition(units, npages, aic)
+    full = uniform > 0 and uniform % 128 == 0
+    # The 192 MiB threshold comes from an A5 random-page sweep.
+    # Tensor lengths use the table capacity to avoid reading the NPU from the host.
+    # Multiple head groups may reuse the same cache lines.
+    bypass_l2 = num_heads == 16 and batch * npages * 128 * 576 * 2 >= 192 * 1024**2
+    items = (units - prefix) * tile_heads
     count = items * splits if splits > 1 else 1
     partial = torch.empty((count, 512), dtype=torch.float32, device=device)
     maxima = torch.empty(count, dtype=torch.float32, device=device)
     sums = torch.empty_like(maxima)
-    _compile_decode(num_heads, splits > 1, aic)(
+    _compile_decode(num_heads, aic, full, bypass_l2, tile_heads)(
         query.view(batch, num_heads, 512),
         query_rope.view(batch, num_heads, 64),
-        key.view(-1, 576),
+        key.view(-1, 128, 576),
         block_table,
         lens,
         output.view(batch, num_heads, 512),
@@ -448,6 +559,7 @@ def fused_infer_attention_score(
         key.shape[0],
         uniform,
         splits,
+        prefix,
         float(scale),
     )
     if splits > 1:
@@ -455,7 +567,7 @@ def fused_infer_attention_score(
             partial.view(items, splits, 512),
             maxima.view(items, splits),
             sums.view(items, splits),
-            output.view(items, 512),
+            output.view(-1, 512)[prefix * tile_heads :],
             items,
             splits,
         )
