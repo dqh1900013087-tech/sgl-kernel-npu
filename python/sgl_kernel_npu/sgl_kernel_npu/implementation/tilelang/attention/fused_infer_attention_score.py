@@ -166,29 +166,30 @@ def _compile_decode(heads: int, split_kv: bool, blocks: int):
                                     )
                                 T.dual_copy(tail, kv_l1[c0 : c0 + 32, 0:K])
 
-                        # Keep every kb access inside one of two sibling
-                        # pipelines so the L0B versions advance per GEMM.
-                        for k in T.Pipelined(5, num_stages=2):
+                        # Separate the four equal-width tiles from the RoPE tail.
+                        # A conditional inside a five-step loop serializes L0B
+                        # reuse on A5. Keep the final step pipelined to advance
+                        # the same ping-pong counter before PV starts.
+                        for k in T.Pipelined(4, num_stages=2):
                             T.assume_conflict(kb)
                             T.assume_conflict(score)
-                            if k < 4:
-                                T.copy(kv_l1[0:N, k * N : (k + 1) * N], kb)
-                                T.gemm(
-                                    qa[k, 0:M, 0:N],
-                                    kb,
-                                    score,
-                                    transpose_B=True,
-                                    clear_accum=(k == 0),
-                                )
-                            else:
-                                T.copy(kv_l1[0:N, D:K], kb[0:N, 0:64])
-                                T.gemm(
-                                    ra,
-                                    kb[0:N, 0:64],
-                                    score,
-                                    transpose_B=True,
-                                    clear_accum=False,
-                                )
+                            T.copy(kv_l1[0:N, k * N : (k + 1) * N], kb)
+                            T.gemm(
+                                qa[k, 0:M, 0:N],
+                                kb,
+                                score,
+                                transpose_B=True,
+                                clear_accum=(k == 0),
+                            )
+                        for k_last in T.Pipelined(1, num_stages=2):
+                            T.copy(kv_l1[0:N, D:K], kb[0:N, 0:64])
+                            T.gemm(
+                                ra,
+                                kb[0:N, 0:64],
+                                score,
+                                transpose_B=True,
+                                clear_accum=False,
+                            )
                         T.dual_copy(score, logits)
 
                         with T.SimdVF():
