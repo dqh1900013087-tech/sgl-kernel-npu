@@ -191,6 +191,9 @@ def kv_rmsnorm_rope_cache(
         # of the final page. Padding is skipped explicitly in the scatter.
         cache = ckv_cache.as_strided(((pages - 1) * stride + page, 576), (576, 1))
         _, cores = get_npu_core_counts(device_index_of(kv))
+        # One row per AIV for short decodes. Share three launch sizes across lengths.
+        if rows <= 16:
+            cores = min(cores, max(4, 1 << (rows - 1).bit_length()))
         index_dtype = "int64" if index.dtype == torch.int64 else "int32"
         # Broadcast angles use one source row for several input rows.
         tile = 1
