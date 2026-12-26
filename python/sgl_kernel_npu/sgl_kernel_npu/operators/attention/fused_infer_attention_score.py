@@ -2,12 +2,32 @@
 
 import torch_npu
 
+from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 _native_fused_infer_attention_score = None
 _native_fused_infer_attention_score_out = None
 _native_fused_infer_attention_score_v2 = None
 _native_fused_infer_attention_score_v2_out = None
+
+
+@register_impl(
+    "attention.fused_infer_attention_score",
+    "tilelang",
+    supported_generations={Generation.ARCH35},
+)
+@register_impl(
+    "attention.fused_infer_attention_score_out",
+    "tilelang",
+    supported_generations={Generation.ARCH35},
+)
+def _fia_tilelang(query, key, value, **kwargs):
+    """Opt-in BF16 paged MLA decode with a 576-wide packed cache."""
+    from ...implementation.tilelang.attention.fused_infer_attention_score import (
+        fused_infer_attention_score,
+    )
+
+    return fused_infer_attention_score(query, key, value, **kwargs)
 
 
 @register_impl("attention.fused_infer_attention_score", "auto")

@@ -2,6 +2,7 @@
 
 import torch_npu
 
+from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 _OP_NAME = "attention.mla_prolog_v3"
@@ -22,6 +23,18 @@ def _torch_native_impl(*args, **kwargs):
 
         _native_impl = mla_prolog_v3
     return _native_impl(*args, **kwargs)
+
+
+@register_impl(_OP_NAME, "tilelang", supported_generations={Generation.ARCH35})
+def _tilelang_impl(*args, **kwargs):
+    if kwargs.get("weight_quant_mode", 0) == 3:
+        from ...implementation.tilelang.attention.mla_prolog_v3_mxfp8 import mla_prolog_v3_mxfp8
+
+        return mla_prolog_v3_mxfp8(*args, **kwargs)
+
+    from ...implementation.tilelang.attention.mla_prolog_v3 import mla_prolog_v3
+
+    return mla_prolog_v3(*args, **kwargs)
 
 
 @register_operator(_OP_NAME)
@@ -46,7 +59,10 @@ def mla_prolog_v3(
     The V3 SDK accepts token activations, Q/KV projection weights, normalization
     weights, rotary tensors, and the latent and rotary caches. cache_index,
     quantization attributes and other optional SDK keywords pass through.
-    Returns the five V3 outputs. auto selects ops-transformer.
+    Returns the five V3 outputs. auto selects ops-transformer. On Ascend 950,
+    impl="tilelang" selects packed BF16 paged caches with BF16 or MXFP8
+    projection weights (weight_quant_mode=0 or 3). Supply ND weights for
+    repeated calls to avoid unpacking NZ projections in the hot path.
     """
     return get_impl_by_name(_OP_NAME, impl)(
         token_x,

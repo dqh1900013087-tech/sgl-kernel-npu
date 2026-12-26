@@ -2,6 +2,7 @@
 
 import torch_npu
 
+from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 _OP_NAME = "mem_cache.kv_rmsnorm_rope_cache"
@@ -14,6 +15,15 @@ def _torch_npu_impl(kv, gamma, cos, sin, index, k_cache, ckv_cache, **kwargs):
     return torch_npu.npu_kv_rmsnorm_rope_cache(
         kv, gamma, cos, sin, index, k_cache, ckv_cache, **kwargs
     )
+
+
+@register_impl(_OP_NAME, "tilelang", supported_generations={Generation.ARCH35})
+def _tilelang_impl(*args, **kwargs):
+    from ...implementation.tilelang.mem_cache.kv_rmsnorm_rope_cache import (
+        kv_rmsnorm_rope_cache as run,
+    )
+
+    return run(*args, **kwargs)
 
 
 @register_impl(_OP_NAME, "torch_native")
@@ -57,6 +67,8 @@ def kv_rmsnorm_rope_cache(
 
     Auto selects ops-transformer and returns the two updated caches and the two
     backend outputs. The last two outputs are valid when is_output_kv is true.
+    The optional arch35 TileLang backend requires BF16 PA_BNSD, an empty
+    k_cache and a packed ckv_cache with 512 latent and 64 rotary channels.
     """
     optional = {"v": v} if v is not None else {}
     return get_impl_by_name(_OP_NAME, impl)(
