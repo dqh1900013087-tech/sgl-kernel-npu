@@ -60,6 +60,7 @@ from .mixed_quant_sparse_flash_mla_metadata_dsl import (
 from .mla_preprocess import mla_preprocess
 from .mla_prolog_v3 import mla_prolog_v3
 from .mlaprolog_v4 import mlaprolog_v4
+from .packed_mla_prolog import packed_mla_prolog
 from .paged_attention import flash_attention_qlens, paged_attention, paged_attention_mla
 from .paged_attention_sink_decode import paged_attention_sink_decode
 from .paged_attention_sink_prefill import paged_attention_sink_prefill
@@ -124,6 +125,7 @@ __all__ = [
     "mla_preprocess",
     "mla_prolog_v3",
     "mlaprolog_v4",
+    "packed_mla_prolog",
     "paged_attention",
     "paged_attention_mla",
     "paged_attention_sink_decode",
